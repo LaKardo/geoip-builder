@@ -1,0 +1,106 @@
+---
+# Форк: сборка наборов правил sing-box (.srs) из тех же списков подсетей,
+# из которых исходный репозиторий собирает geoip.dat (см. build-Ip.yml и config.json).
+# Результат — ветка rule-set: geoip-ru.srs, geoip-private.srs, geoip-whitelist.srs.
+name: Build SRS
+on:
+  schedule:
+    - cron: '10 4 * * *'
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - scripts/build-srs.sh
+      - .github/workflows/build-srs.yml
+
+concurrency:
+  group: build-srs
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      SING_BOX_VERSION: 1.14.6
+      # Те же источники, что в build-Ip.yml.
+      DIRECT_URL: https://raw.githubusercontent.com/hydraponique/roscomvpn-geoip/refs/heads/release/text/direct.txt
+      PRIVATE_URL: https://raw.githubusercontent.com/hydraponique/roscomvpn-geoip/refs/heads/release/text/private.txt
+      WHITELIST_URL: https://raw.githubusercontent.com/kirilllavrov/whitelists/refs/heads/main/release/IP-whitelist-common.txt
+      BRANCH: rule-set
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install sing-box
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 \
+            "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-amd64.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP"
+          echo "SING_BOX=$RUNNER_TEMP/sing-box-${SING_BOX_VERSION}-linux-amd64/sing-box" >> "$GITHUB_ENV"
+
+      - name: Download input lists
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/in"
+          cd "$RUNNER_TEMP/in"
+          CURL="curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused"
+          $CURL -o direct.txt "$DIRECT_URL"
+          $CURL -o private.txt "$PRIVATE_URL"
+          $CURL -o IP-whitelist.txt "$WHITELIST_URL"
+
+      # Та же проверка, что перед сборкой geoip.dat: обрезанный или пустой список
+      # не должен затереть рабочие наборы.
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          cp config.json "$RUNNER_TEMP/in/config.json"
+          python3 scripts/validate_inputs.py "$RUNNER_TEMP/in" \
+            "direct.txt=$DIRECT_URL" \
+            "private.txt=$PRIVATE_URL" \
+            "IP-whitelist.txt=$WHITELIST_URL" \
+            --min-lines direct.txt=20000 \
+            --min-lines private.txt=10 \
+            --min-lines IP-whitelist.txt=300
+
+      - name: Build rule sets
+        run: |
+          set -euo pipefail
+          bash scripts/build-srs.sh "$RUNNER_TEMP/out" \
+            "ru=$RUNNER_TEMP/in/direct.txt" \
+            "private=$RUNNER_TEMP/in/private.txt" \
+            "whitelist=$RUNNER_TEMP/in/IP-whitelist.txt"
+          ( cd "$RUNNER_TEMP/out" && ls -1 *.srs > list.txt )
+          cp "$RUNNER_TEMP/in/sources.json" "$RUNNER_TEMP/out/sources.json"
+
+      - name: Publish to rule-set branch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          url="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          cd "$RUNNER_TEMP/out"
+          git init -q -b "$BRANCH"
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add -A
+          git commit -q -m "build: update rule sets ($(date -u +%Y-%m-%d))"
+
+          old=""
+          if git fetch -q --depth 1 "$url" "$BRANCH" 2>/dev/null; then
+            old=$(git rev-parse 'FETCH_HEAD^{tree}')
+          fi
+          if [ "$old" = "$(git rev-parse 'HEAD^{tree}')" ]; then
+            echo "Наборы без изменений"
+            exit 0
+          fi
+          git push -q --force "$url" "HEAD:refs/heads/$BRANCH"
+          {
+            echo "### Наборы правил обновлены"
+            echo ""
+            echo "\`https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${BRANCH}/geoip-<имя>.srs\`"
+          } >> "$GITHUB_STEP_SUMMARY"
