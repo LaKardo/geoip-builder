@@ -1,0 +1,3 @@
+geoip-private.srs
+geoip-ru.srs
+geoip-whitelist.srs
